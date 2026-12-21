@@ -34,7 +34,7 @@
 
 /* ==================== 个人信息：改成你自己的 ==================== */
 #define STUDENT_NAME	"杨韵琪"
-#define STUDENT_ID		"0000000000"	/* TODO 换成你的学号 */
+#define STUDENT_ID		"000000000000"	/* TODO 换成你的学号 */
 
 /* 页面编号 */
 #define PAGE_ENV		0
