@@ -12,6 +12,7 @@
 #include "dht11.h"
 #include "rtc.h"
 #include "touch.h"
+#include "mpu6050.h"
 
 /**
   * FreeRTOS + 温湿度 + 时钟 + LCD 显示（野火指南者 STM32F103ZE）
@@ -47,6 +48,7 @@
 #define LED_TASK_PRIO	2
 #define LCD_TASK_PRIO	2
 #define PRINT_TASK_PRIO	1
+#define IMU_TASK_PRIO	3
 
 /* 任务栈大小，单位是“字”（1 字 = 4 字节） */
 #define ENV_TASK_STACK		192
@@ -54,16 +56,20 @@
 #define LED_TASK_STACK		128
 #define LCD_TASK_STACK		320		/* 要 sprintf，给大一点 */
 #define PRINT_TASK_STACK	384
+#define IMU_TASK_STACK		192		/* 浮点/乘法都用不上，够用 */
 
 static TaskHandle_t s_task_led   = NULL;
 static TaskHandle_t s_task_key   = NULL;
 static TaskHandle_t s_task_env   = NULL;
 static TaskHandle_t s_task_lcd   = NULL;
 static TaskHandle_t s_task_print = NULL;
+static TaskHandle_t s_task_imu   = NULL;
 
 /* 任务之间共享的数据：8 位变量在 Cortex-M3 上单次读写是原子的，
  * 这些量只是显示用，允许偶尔读到旧值，所以不加锁 */
 static volatile uint8_t s_page    = PAGE_ENV;	/* 当前页面 */
+static volatile uint16_t s_steps   = 0;			/* 计步数 */
+static volatile uint8_t  s_mpu_ok  = 0;			/* MPU6050 是否在线 */
 static volatile uint8_t s_dht_ok  = 0;			/* 最近一次温湿度是否读到 */
 static volatile uint8_t s_temp_i  = 0;
 static volatile uint8_t s_temp_d  = 0;
@@ -71,6 +77,7 @@ static volatile uint8_t s_humi    = 0;
 
 static void Task_LED(void *pvParameters);
 static void Task_KEY(void *pvParameters);
+static void Task_IMU(void *pvParameters);
 static void Task_ENV(void *pvParameters);
 static void Task_LCD(void *pvParameters);
 static void Task_PRINT(void *pvParameters);
@@ -113,9 +120,10 @@ static void DrawPageEnv(void)
 	ShowTextCenter(16, "环境监测", LCD_BLACK, LCD_WHITE, 2);
 	LCD_DrawHLine(20, 62, 200, LCD_GRAY);
 
-	LCD_ShowText(16, 86,  "温度", LCD_BLACK, LCD_WHITE, 2);
-	LCD_ShowText(16, 140, "湿度", LCD_BLACK, LCD_WHITE, 2);
-	LCD_ShowText(16, 206, "时间", LCD_BLACK, LCD_WHITE, 2);
+	LCD_ShowText(16, 78,  "温度", LCD_BLACK, LCD_WHITE, 2);
+	LCD_ShowText(16, 122, "湿度", LCD_BLACK, LCD_WHITE, 2);
+	LCD_ShowText(16, 166, "步数", LCD_BLACK, LCD_WHITE, 2);
+	LCD_ShowText(16, 210, "时间", LCD_BLACK, LCD_WHITE, 2);
 	LCD_ShowText(16, 252, "日期", LCD_BLACK, LCD_WHITE, 1);
 
 	RefreshEnvValues();
@@ -131,15 +139,26 @@ static void RefreshEnvValues(void)
 	if (s_dht_ok)
 	{
 		sprintf(buf, " %2d.%d C ", s_temp_i, s_temp_d);
-		LCD_ShowText(96, 86, buf, LCD_BLACK, LCD_WHITE, 2);
+		LCD_ShowText(96, 78, buf, LCD_BLACK, LCD_WHITE, 2);
 
 		sprintf(buf, " %2d %%  ", s_humi);
-		LCD_ShowText(96, 140, buf, LCD_BLACK, LCD_WHITE, 2);
+		LCD_ShowText(96, 122, buf, LCD_BLACK, LCD_WHITE, 2);
 	}
 	else
 	{
-		LCD_ShowText(96, 86,  " -- ", LCD_BLACK, LCD_WHITE, 2);
-		LCD_ShowText(96, 140, " -- ", LCD_BLACK, LCD_WHITE, 2);
+		LCD_ShowText(96, 78,  " -- ", LCD_BLACK, LCD_WHITE, 2);
+		LCD_ShowText(96, 122, " -- ", LCD_BLACK, LCD_WHITE, 2);
+	}
+
+	/* 步数：显示在温湿度下面，MPU6050 没接上就显示 -- */
+	if (s_mpu_ok)
+	{
+		sprintf(buf, " %4d 步", s_steps);
+		LCD_ShowText(96, 166, buf, LCD_BLACK, LCD_WHITE, 2);
+	}
+	else
+	{
+		LCD_ShowText(96, 166, " -- ", LCD_BLACK, LCD_WHITE, 2);
 	}
 }
 
@@ -152,7 +171,7 @@ static void RefreshTimeValues(void)
 	RTC_GetDateTime(&year, &month, &day, &hour, &minute, &second);
 
 	sprintf(buf, "%02d:%02d:%02d", hour, minute, second);
-	LCD_ShowText(96, 206, buf, LCD_BLACK, LCD_WHITE, 2);
+	LCD_ShowText(96, 210, buf, LCD_BLACK, LCD_WHITE, 2);
 
 	sprintf(buf, "%04d-%02d-%02d", year, month, day);
 	LCD_ShowText(60, 252, buf, LCD_BLACK, LCD_WHITE, 1);
@@ -226,6 +245,77 @@ static void Task_KEY(void *pvParameters)
 		}
 
 		vTaskDelay(pdMS_TO_TICKS(20));
+	}
+}
+
+/* ===================== MPU6050 计步参数 ===================== */
+/* 加速度平方和判定：1g 时原始值 8192（±4g 量程），各轴先 /4 再平方，
+   静止时约 2048^2 = 4.19e6；用力晃一下能到 1.3g 以上 */
+#define STEP_Q_HI		7650000L	/* 上阈值：约 1.35g，超过认为“晃起来了” */
+#define STEP_Q_LO		4700000L	/* 下阈值：约 1.06g，回落到这里才允许下一次 */
+#define STEP_MIN_MS		280			/* 两次计步最小间隔，防止一次晃动算多步 */
+
+static int32_t AccelQ(int16_t ax, int16_t ay, int16_t az)
+{
+	int32_t x = ax / 4;
+	int32_t y = ay / 4;
+	int32_t z = az / 4;
+
+	return x * x + y * y + z * z;
+}
+
+/* ===================== 任务：MPU6050 计步 ===================== */
+static void Task_IMU(void *pvParameters)
+{
+	int16_t ax, ay, az;
+	int32_t q;
+	uint8_t armed = 0;
+	TickType_t t_last = 0;
+	TickType_t t_now;
+
+	(void)pvParameters;
+
+	s_mpu_ok = (MPU6050_Init() == 0) ? 1 : 0;
+
+	if (s_mpu_ok)
+	{
+		printf("[IMU] MPU6050 在线，WHO_AM_I=0x%02X，计步已启动\r\n",
+		       (unsigned int)MPU6050_WhoAmI());
+	}
+	else
+	{
+		printf("[IMU] 没检测到 MPU6050，检查 PB6(SCL)/PB7(SDA)/3.3V/GND\r\n");
+	}
+
+	for (;;)
+	{
+		if (s_mpu_ok && (MPU6050_ReadAccel(&ax, &ay, &az) == 0))
+		{
+			q = AccelQ(ax, ay, az);
+
+			if (!armed)
+			{
+				if (q > STEP_Q_HI)			/* 晃起来了 */
+				{
+					armed = 1;
+					t_now = xTaskGetTickCount();
+
+					/* 间隔够了才记一步，而且要从低位回落才能再记 */
+					if ((uint32_t)(t_now - t_last) >= pdMS_TO_TICKS(STEP_MIN_MS))
+					{
+						t_last = t_now;
+						s_steps++;
+						printf("[STEP] %u\r\n", (unsigned int)s_steps);
+					}
+				}
+			}
+			else if (q < STEP_Q_LO)
+			{
+				armed = 0;					/* 回到平静状态，准备下一次 */
+			}
+		}
+
+		vTaskDelay(pdMS_TO_TICKS(20));		/* 50Hz 采样，足够抓晃动 */
 	}
 }
 
@@ -436,6 +526,7 @@ int main(void)
 	RTC_Init();
 	printf(" RTC 时钟源 = %s\r\n", RTC_IsLSE() ? "LSE 32.768kHz" : "LSI（内部低速，会走不准）");
 	printf(" 校时命令：SET 2026-12-21 10:30:00\r\n");
+	printf(" MPU6050 计步：晃一下就 +1 步，显示在温湿度下面\r\n");
 	printf("==================================================\r\n");
 
 	xTaskCreate(Task_ENV,   "ENV",   ENV_TASK_STACK,   NULL, ENV_TASK_PRIO,   &s_task_env);
@@ -443,6 +534,7 @@ int main(void)
 	xTaskCreate(Task_LED,   "LED",   LED_TASK_STACK,   NULL, LED_TASK_PRIO,   &s_task_led);
 	xTaskCreate(Task_LCD,   "LCD",   LCD_TASK_STACK,   NULL, LCD_TASK_PRIO,   &s_task_lcd);
 	xTaskCreate(Task_PRINT, "PRINT", PRINT_TASK_STACK, NULL, PRINT_TASK_PRIO, &s_task_print);
+	xTaskCreate(Task_IMU,   "IMU",   IMU_TASK_STACK,   NULL, IMU_TASK_PRIO,   &s_task_imu);
 
 	vTaskStartScheduler();
 

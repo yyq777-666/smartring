@@ -631,6 +631,16 @@
               <FileName>touch.h</FileName>
               <FileType>5</FileType>
               <FilePath>..\..\User\FreeRTOS_LCD_Monitor\touch.h</FilePath>
+            </File>
+            <File>
+              <FileName>mpu6050.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\..\User\FreeRTOS_LCD_Monitor\mpu6050.c</FilePath>
+            </File>
+            <File>
+              <FileName>mpu6050.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>..\..\User\FreeRTOS_LCD_Monitor\mpu6050.h</FilePath>
             </File>            <File>
               <FileName>dht11.c</FileName>
               <FileType>1</FileType>
